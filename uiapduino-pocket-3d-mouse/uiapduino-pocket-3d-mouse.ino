@@ -1,11 +1,14 @@
 // UIAPduino Pocket 3D Mouse
 //
-// UIAPduino Pro Micro CH32V003 V1.4 用の Fusion 360 ビューポート操作スケッチ。
+// UIAPduino Pro Micro CH32V003 V1.4 用の Fusion 360 / Blender 共用スケッチ。
+// スティックのみはパン、D5押下中はShift+中ボタンのオービット、
+// D7押下中は標準HIDマウスとしてカーソルを移動する。
+// Fusionでは前者がパン、後者がオービット。Blenderでは逆になる。
 //
 // 配線:
 //   KY-023 VRX -> A0
 //   KY-023 VRY -> A1
-//   KY-023 SW  -> D7（予備入力。現在は未使用）
+//   KY-023 SW  -> D7（押している間はカーソル移動）
 //   外付けタクトスイッチ -> D5 と GND
 //
 // 書き込み時のボード設定:
@@ -30,11 +33,13 @@ constexpr int DEADZONE = 100;
 
 // 10msごとに送る最大移動量。最初は安全側の速度にしている。
 constexpr int MAX_MOTION = 8;
+// D7カーソル移動の速度。パン・オービットとは独立して調整する。
+constexpr int MAX_CURSOR_MOTION = 8;
 constexpr unsigned long UPDATE_INTERVAL_MS = 10;
 constexpr unsigned long DEBOUNCE_MS = 25;
 constexpr unsigned long HID_REPORT_SETTLE_MS = 20;
 
-// Fusion 360で方向が逆に感じる場合は、該当値をtrueに変更する。
+// 操作方向が合わない場合は、該当値を変更する。
 constexpr bool INVERT_X = false;
 constexpr bool INVERT_Y = true;
 constexpr bool SWAP_XY = true;
@@ -45,9 +50,13 @@ int centerY = 512;
 bool rawActionButton = HIGH;
 bool stableActionButton = HIGH;
 unsigned long actionButtonChangedAt = 0;
+bool rawJoystickButton = HIGH;
+bool stableJoystickButton = HIGH;
+unsigned long joystickButtonChangedAt = 0;
 
 bool navigationActive = false;
 bool orbitModeActive = false;
+bool cursorModeActive = false;
 unsigned long lastUpdateAt = 0;
 
 int readCenteredAxis(uint8_t pin) {
@@ -62,7 +71,7 @@ int readCenteredAxis(uint8_t pin) {
   return static_cast<int>(sum / SAMPLES);
 }
 
-int axisToMotion(int rawValue, int centerValue, bool invert) {
+int axisToMotion(int rawValue, int centerValue, bool invert, int maxMotion) {
   const int delta = rawValue - centerValue;
   const int magnitude = abs(delta);
 
@@ -75,8 +84,8 @@ int axisToMotion(int rawValue, int centerValue, bool invert) {
                                ? 1023 - centerValue - DEADZONE
                                : centerValue - DEADZONE;
   const int usableRange = max(1, availableRange);
-  int motion = ((magnitude - DEADZONE) * MAX_MOTION) / usableRange;
-  motion = min(MAX_MOTION, max(1, motion));
+  int motion = ((magnitude - DEADZONE) * maxMotion) / usableRange;
+  motion = min(maxMotion, max(1, motion));
 
   if (delta < 0) {
     motion = -motion;
@@ -105,6 +114,25 @@ void updateActionButton() {
 
 bool actionButtonPressed() {
   return stableActionButton == LOW;
+}
+
+void updateJoystickButton() {
+  const bool currentRaw = digitalRead(JOYSTICK_BUTTON_PIN);
+  const unsigned long now = millis();
+
+  if (currentRaw != rawJoystickButton) {
+    rawJoystickButton = currentRaw;
+    joystickButtonChangedAt = now;
+  }
+
+  if (stableJoystickButton != rawJoystickButton &&
+      now - joystickButtonChangedAt >= DEBOUNCE_MS) {
+    stableJoystickButton = rawJoystickButton;
+  }
+}
+
+bool joystickButtonPressed() {
+  return stableJoystickButton == LOW;
 }
 
 void releaseNavigation() {
@@ -165,6 +193,7 @@ void setup() {
 
 void loop() {
   updateActionButton();
+  updateJoystickButton();
 
   const unsigned long now = millis();
   if (now - lastUpdateAt < UPDATE_INTERVAL_MS) {
@@ -172,14 +201,38 @@ void loop() {
   }
   lastUpdateAt = now;
 
-  const int xMotion = axisToMotion(analogRead(JOYSTICK_X_PIN), centerX, INVERT_X);
-  const int yMotion = axisToMotion(analogRead(JOYSTICK_Y_PIN), centerY, INVERT_Y);
+  const int maxMotion = joystickButtonPressed() ? MAX_CURSOR_MOTION : MAX_MOTION;
+  const int xMotion = axisToMotion(analogRead(JOYSTICK_X_PIN), centerX, INVERT_X,
+                                   maxMotion);
+  const int yMotion = axisToMotion(analogRead(JOYSTICK_Y_PIN), centerY, INVERT_Y,
+                                   maxMotion);
   const bool moving = xMotion != 0 || yMotion != 0;
 
   if (!moving) {
     // 中央へ戻ったら、必ず中ボタンとShiftを解放する。
     releaseNavigation();
+    cursorModeActive = false;
     return;
+  }
+
+  if (joystickButtonPressed()) {
+    // カーソル移動では中ボタン・Shiftを保持しない。
+    if (!cursorModeActive) {
+      releaseNavigation();
+      delay(HID_REPORT_SETTLE_MS);
+      cursorModeActive = true;
+    }
+
+    const int mouseXMotion = SWAP_XY ? yMotion : xMotion;
+    const int mouseYMotion = SWAP_XY ? xMotion : yMotion;
+    Mouse.move(mouseXMotion, mouseYMotion);
+    return;
+  }
+
+  if (cursorModeActive) {
+    // カーソル移動レポートとナビゲーション押下レポートを分離する。
+    cursorModeActive = false;
+    delay(HID_REPORT_SETTLE_MS);
   }
 
   const bool orbitMode = actionButtonPressed();
