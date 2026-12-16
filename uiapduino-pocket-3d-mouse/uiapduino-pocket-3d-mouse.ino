@@ -171,6 +171,13 @@ void changeNavigationMode(bool orbitMode) {
 }
 
 void setup() {
+  // UIAPduino Pro Micro CH32V003 V1.4: reset-button seamless bootloader switch.
+  if (FLASH->STATR & (1 << 14)) {
+    NVIC_SystemReset();
+  }
+  SystemReset_StartMode(Start_Mode_BOOT);
+  pinMode(PD4, OUTPUT);
+
   pinMode(ACTION_BUTTON_PIN, INPUT_PULLUP);
   pinMode(JOYSTICK_BUTTON_PIN, INPUT_PULLUP);
 
