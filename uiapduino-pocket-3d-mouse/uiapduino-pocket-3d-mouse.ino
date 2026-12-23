@@ -2,13 +2,13 @@
 //
 // UIAPduino Pro Micro CH32V003 V1.4 用の Fusion 360 / Blender 共用スケッチ。
 // スティックのみはパン、D5押下中はShift+中ボタンのオービット、
-// D7押下中は標準HIDマウスとしてカーソルを移動する。
+// D7を押すたびに、ナビゲーションと標準HIDカーソル移動を切り替える。
 // Fusionでは前者がパン、後者がオービット。Blenderでは逆になる。
 //
 // 配線:
 //   KY-023 VRX -> A0
 //   KY-023 VRY -> A1
-//   KY-023 SW  -> D7（押している間はカーソル移動）
+//   KY-023 SW  -> D7（押すたびにカーソル／ナビゲーション切替）
 //   外付けタクトスイッチ -> D5 と GND
 //
 // 書き込み時のボード設定:
@@ -53,6 +53,7 @@ unsigned long actionButtonChangedAt = 0;
 bool rawJoystickButton = HIGH;
 bool stableJoystickButton = HIGH;
 unsigned long joystickButtonChangedAt = 0;
+bool cursorModeChanged = false;
 
 bool navigationActive = false;
 bool orbitModeActive = false;
@@ -128,11 +129,11 @@ void updateJoystickButton() {
   if (stableJoystickButton != rawJoystickButton &&
       now - joystickButtonChangedAt >= DEBOUNCE_MS) {
     stableJoystickButton = rawJoystickButton;
+    if (stableJoystickButton == LOW) {
+      cursorModeActive = !cursorModeActive;
+      cursorModeChanged = true;
+    }
   }
-}
-
-bool joystickButtonPressed() {
-  return stableJoystickButton == LOW;
 }
 
 void releaseNavigation() {
@@ -195,6 +196,9 @@ void setup() {
   rawActionButton = digitalRead(ACTION_BUTTON_PIN);
   stableActionButton = rawActionButton;
   actionButtonChangedAt = millis();
+  rawJoystickButton = digitalRead(JOYSTICK_BUTTON_PIN);
+  stableJoystickButton = rawJoystickButton;
+  joystickButtonChangedAt = millis();
   lastUpdateAt = millis();
 }
 
@@ -208,38 +212,33 @@ void loop() {
   }
   lastUpdateAt = now;
 
-  const int maxMotion = joystickButtonPressed() ? MAX_CURSOR_MOTION : MAX_MOTION;
+  const int maxMotion = cursorModeActive ? MAX_CURSOR_MOTION : MAX_MOTION;
   const int xMotion = axisToMotion(analogRead(JOYSTICK_X_PIN), centerX, INVERT_X,
                                    maxMotion);
   const int yMotion = axisToMotion(analogRead(JOYSTICK_Y_PIN), centerY, INVERT_Y,
                                    maxMotion);
   const bool moving = xMotion != 0 || yMotion != 0;
 
+  if (cursorModeChanged) {
+    if (cursorModeActive) {
+      releaseNavigation();
+    }
+    delay(HID_REPORT_SETTLE_MS);
+    cursorModeChanged = false;
+  }
+
   if (!moving) {
     // 中央へ戻ったら、必ず中ボタンとShiftを解放する。
     releaseNavigation();
-    cursorModeActive = false;
-    return;
-  }
-
-  if (joystickButtonPressed()) {
-    // カーソル移動では中ボタン・Shiftを保持しない。
-    if (!cursorModeActive) {
-      releaseNavigation();
-      delay(HID_REPORT_SETTLE_MS);
-      cursorModeActive = true;
-    }
-
-    const int mouseXMotion = SWAP_XY ? yMotion : xMotion;
-    const int mouseYMotion = SWAP_XY ? xMotion : yMotion;
-    Mouse.move(mouseXMotion, mouseYMotion);
     return;
   }
 
   if (cursorModeActive) {
-    // カーソル移動レポートとナビゲーション押下レポートを分離する。
-    cursorModeActive = false;
-    delay(HID_REPORT_SETTLE_MS);
+    // D7トグルでカーソルモード中は、移動レポートだけを送信する。
+    const int mouseXMotion = SWAP_XY ? yMotion : xMotion;
+    const int mouseYMotion = SWAP_XY ? xMotion : yMotion;
+    Mouse.move(mouseXMotion, mouseYMotion);
+    return;
   }
 
   const bool orbitMode = actionButtonPressed();
